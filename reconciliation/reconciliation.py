@@ -6,6 +6,7 @@ import re
 import unicodedata
 from datetime import datetime
 from difflib import SequenceMatcher
+from itertools import combinations
 
 import openpyxl
 import pandas as pd
@@ -16,11 +17,14 @@ from openpyxl.styles import PatternFill
 # ==============================================================================
 DEFAULT_EXTRAIT = "compte_courant_261021_261213.xlsx"
 DEFAULT_JOURNAL = "comptabilite-journal-20261213101221.xlsx"
-DEFAULT_NOUVELLE_FEUILLE = "Operations_Non_Comptabilisees"
+DEFAULT_NOUVELLE_FEUILLE = "Operations_A_Verifier_Ou_Non_Comptabilisees"
 
-SEUIL_VERT = 0.72    # Correspondance jugée fiable (date + montant + tiers/libellé)
-SEUIL_ORANGE = 0.40  # Doute : correspondance partielle
-TOLERANCE_JOURS = 3  # Écart de jours accepté entre date opération et date journal
+SEUIL_VERT = 0.70          # Correspondance fiable (1-à-1 ou regroupée)
+SEUIL_ORANGE = 0.38        # Doute : correspondance partielle
+SEUIL_TEXTE_GROUPE = 0.35  # Similarité minimale pour autoriser un regroupement
+TOLERANCE_JOURS = 3        # Écart maximal de jours accepté pour une correspondance directe
+FENETRE_GROUPE_JOURS = 7   # Fenêtre de jours pour combiner plusieurs opérations (N-à-1 / 1-à-N)
+MAX_TAILLE_GROUPE = 4      # Nombre max d'opérations combinées dans un même groupe
 
 FILL_VERT = PatternFill(start_color="C6EFCE", end_color="C6EFCE", fill_type="solid")
 FILL_ROUGE = PatternFill(start_color="FFC7CE", end_color="FFC7CE", fill_type="solid")
@@ -32,7 +36,11 @@ FILL_ORANGE = PatternFill(start_color="FFEB9C", end_color="FFEB9C", fill_type="s
 # ==============================================================================
 def parse_args():
     parser = argparse.ArgumentParser(
-        description="Réconcilie un extrait de compte courant avec un journal comptable."
+        description=(
+            "Réconcilie un extrait de compte courant avec un journal comptable, "
+            "avec gestion des paiements fractionnés/regroupés (1-à-N et N-à-1) "
+            "et copie des lignes ORANGE et ROUGE dans une nouvelle feuille."
+        )
     )
     parser.add_argument(
         "-e",
@@ -56,7 +64,7 @@ def parse_args():
         "-f",
         "--feuille",
         default=DEFAULT_NOUVELLE_FEUILLE,
-        help=f"Nom de la feuille pour les opérations non comptabilisées (défaut : {DEFAULT_NOUVELLE_FEUILLE})",
+        help=f"Nom de la nouvelle feuille pour les lignes ORANGE et ROUGE (défaut : {DEFAULT_NOUVELLE_FEUILLE})",
     )
     parser.add_argument(
         "--seuil-vert",
@@ -71,10 +79,28 @@ def parse_args():
         help=f"Seuil de similarité pour le statut ORANGE (défaut : {SEUIL_ORANGE})",
     )
     parser.add_argument(
+        "--seuil-groupe",
+        type=float,
+        default=SEUIL_TEXTE_GROUPE,
+        help=f"Seuil minimal de similarité textuelle pour combiner/diviser (défaut : {SEUIL_TEXTE_GROUPE})",
+    )
+    parser.add_argument(
         "--tolerance-jours",
         type=int,
         default=TOLERANCE_JOURS,
-        help=f"Écart maximal de jours accepté (défaut : {TOLERANCE_JOURS})",
+        help=f"Écart maximal de jours accepté en 1-à-1 (défaut : {TOLERANCE_JOURS})",
+    )
+    parser.add_argument(
+        "--fenetre-groupe",
+        type=int,
+        default=FENETRE_GROUPE_JOURS,
+        help=f"Fenêtre de jours pour combiner/diviser des opérations (défaut : {FENETRE_GROUPE_JOURS})",
+    )
+    parser.add_argument(
+        "--max-groupe",
+        type=int,
+        default=MAX_TAILLE_GROUPE,
+        help=f"Nombre maximal d'opérations dans un groupe combiné (défaut : {MAX_TAILLE_GROUPE})",
     )
     args = parser.parse_args()
 
@@ -86,7 +112,7 @@ def parse_args():
 
 
 # ==============================================================================
-# FONCTIONS UTILITAIRES DE NORMALISATION
+# FONCTIONS UTILITAIRES DE NORMALISATION ET SIMILARITÉ
 # ==============================================================================
 def normaliser_texte(valeur) -> str:
     """Minuscules, sans accents, sans ponctuation superflue, espaces compressés."""
@@ -101,7 +127,7 @@ def normaliser_texte(valeur) -> str:
 
 
 def parser_date(valeur):
-    """Convertit une date (datetime, string JJ/MM/AAAA ou AAAA-MM-JJ) en date."""
+    """Convertit une date (datetime, date ou chaîne) en objet datetime.date."""
     if valeur is None or (isinstance(valeur, float) and pd.isna(valeur)):
         return None
     if isinstance(valeur, datetime):
@@ -118,7 +144,7 @@ def parser_date(valeur):
 
 
 def parser_montant(valeur):
-    """Convertit un montant en float positif (valeur absolue) pour comparaison."""
+    """Convertit un montant en float positif arrondi au centime."""
     if valeur is None or (isinstance(valeur, float) and pd.isna(valeur)):
         return None
     if isinstance(valeur, (int, float)):
@@ -161,11 +187,34 @@ def similarite_texte(a: str, b: str) -> float:
     return max(ratio, 0.5 * jaccard + 0.5 * containment)
 
 
+def score_texte_paire(lib_extrait: str, tiers_journal: str, lib_journal: str) -> float:
+    """Meilleure similarité entre le libellé extrait et le tiers ou le libellé du journal."""
+    s_tiers = similarite_texte(lib_extrait, tiers_journal) if tiers_journal else 0.0
+    s_lib = similarite_texte(lib_extrait, lib_journal) if lib_journal else 0.0
+    return max(s_tiers, s_lib)
+
+
+def score_date_ecart(ecart_jours: int, tolerance: int) -> float:
+    if ecart_jours <= tolerance:
+        return 1.0 - (ecart_jours / (tolerance + 1)) * 0.25
+    if ecart_jours <= 10:
+        return 0.45
+    return 0.0
+
+
+def ecart_jours_min(dates_a, dates_b) -> int:
+    valid_a = [d for d in dates_a if d is not None]
+    valid_b = [d for d in dates_b if d is not None]
+    if not valid_a or not valid_b:
+        return 999
+    return min(abs((da - db).days) for da in valid_a for db in valid_b)
+
+
 # ==============================================================================
 # CHARGEMENT DES FICHIERS
 # ==============================================================================
-def charger_journal(chemin: str) -> pd.DataFrame:
-    """Charge le journal comptable et repère automatiquement la ligne d'en-tête."""
+def charger_journal(chemin: str) -> list[dict]:
+    """Charge le journal comptable sous forme de liste d'écritures normalisées."""
     wb = openpyxl.load_workbook(chemin, data_only=True)
     ws = wb.active
 
@@ -187,12 +236,10 @@ def charger_journal(chemin: str) -> pd.DataFrame:
     col_montant = next((c for c in df.columns if normaliser_texte(c) == "montant"), None)
     col_libelle = next((c for c in df.columns if normaliser_texte(c) == "libelle"), None)
     col_contact = next((c for c in df.columns if normaliser_texte(c) == "contact"), None)
-    col_emetteur = next(
-        (c for c in df.columns if "emetteur" in normaliser_texte(c)), None
-    )
+    col_emetteur = next((c for c in df.columns if "emetteur" in normaliser_texte(c)), None)
 
-    records = []
-    for _, row in df.iterrows():
+    ecritures = []
+    for idx, row in df.iterrows():
         mnt = parser_montant(row[col_montant]) if col_montant else None
         if mnt is None:
             continue
@@ -205,8 +252,9 @@ def charger_journal(chemin: str) -> pd.DataFrame:
             tiers_parts.append(str(row[col_emetteur]))
         tiers = normaliser_texte(" ".join(tiers_parts))
 
-        records.append(
+        ecritures.append(
             {
+                "idx": idx,
                 "date": dt,
                 "montant": mnt,
                 "libelle": lib,
@@ -214,7 +262,7 @@ def charger_journal(chemin: str) -> pd.DataFrame:
             }
         )
 
-    return pd.DataFrame(records)
+    return ecritures
 
 
 def charger_extrait_lignes(chemin: str):
@@ -250,60 +298,151 @@ def charger_extrait_lignes(chemin: str):
 
 
 # ==============================================================================
-# LOGIQUE DE RÉCONCILIATION
+# RÉCONCILIATION (1-À-1, N-À-1 ET 1-À-N)
 # ==============================================================================
-def evaluer_operation(
-    op_date,
-    op_valeur,
-    op_montant,
-    op_libelle,
-    journal_df: pd.DataFrame,
-    seuil_vert: float,
-    seuil_orange: float,
-    tolerance_jours: int,
-):
-    if op_montant is None or journal_df.empty:
-        return "ROUGE"
+def evaluer_operations_avec_groupes(operations_extrait: list[dict], ecritures_journal: list[dict], args):
+    """
+    Évalue chaque opération de l'extrait en testant :
+    1) Correspondance directe 1-à-1
+    2) N-à-1 : plusieurs opérations de l'extrait (texte similaire + dates proches)
+       dont la somme égale une écriture du journal
+    3) 1-à-N : une opération de l'extrait dont le montant égale la somme de plusieurs
+       écritures du journal (texte similaire + dates proches)
+    Retourne une liste de tuples : (statut, detail_rapprochement).
+    """
+    n_ops = len(operations_extrait)
+    resultats = [("ROUGE", "") for _ in range(n_ops)]
 
-    candidats = journal_df[(journal_df["montant"] - op_montant).abs() <= 0.01]
-    if candidats.empty:
-        return "ROUGE"
+    # --- Étape 1 : Correspondance directe 1-à-1 ---
+    for i, op in enumerate(operations_extrait):
+        if op["montant"] is None:
+            continue
 
-    meilleur_statut = "ROUGE"
-    dates_op = [d for d in (op_date, op_valeur) if d is not None]
+        candidats = [j for j in ecritures_journal if abs(j["montant"] - op["montant"]) <= 0.01]
+        if not candidats:
+            continue
 
-    for _, jrow in candidats.iterrows():
-        if dates_op and jrow["date"] is not None:
-            ecart_jours = min(abs((d - jrow["date"]).days) for d in dates_op)
-        else:
-            ecart_jours = 999
+        meilleur_statut = "ROUGE"
+        meilleur_detail = ""
+        dates_op = [op["date"], op["valeur"]]
 
-        score_tiers = similarite_texte(op_libelle, jrow["tiers"]) if jrow["tiers"] else 0.0
-        score_lib = similarite_texte(op_libelle, jrow["libelle"]) if jrow["libelle"] else 0.0
-        score_txt = max(score_tiers, score_lib)
+        for j in candidats:
+            ecart = ecart_jours_min(dates_op, [j["date"]])
+            s_txt = score_texte_paire(op["libelle_norm"], j["tiers"], j["libelle"])
+            s_date = score_date_ecart(ecart, args.tolerance_jours)
+            s_global = 0.35 * s_date + 0.65 * s_txt
 
-        if ecart_jours <= tolerance_jours:
-            score_date = 1.0 - (ecart_jours / (tolerance_jours + 1)) * 0.25
-        elif ecart_jours <= 10:
-            score_date = 0.45
-        else:
-            score_date = 0.0
+            if ecart <= args.tolerance_jours and s_global >= args.seuil_vert:
+                meilleur_statut = "VERT"
+                meilleur_detail = f"1-à-1 (score={s_global:.2f}, écart={ecart}j)"
+            elif meilleur_statut != "VERT":
+                if (ecart <= 10 and s_global >= args.seuil_orange) or (
+                    ecart <= args.tolerance_jours and op["montant"] > 0
+                ):
+                    meilleur_statut = "ORANGE"
+                    meilleur_detail = f"Doute 1-à-1 (score={s_global:.2f}, écart={ecart}j)"
 
-        score_global = 0.35 * score_date + 0.65 * score_txt
+        if meilleur_statut != "ROUGE":
+            resultats[i] = (meilleur_statut, meilleur_detail)
 
-        if ecart_jours <= tolerance_jours and score_global >= seuil_vert:
-            meilleur_statut = "VERT"
-        elif meilleur_statut != "VERT":
-            if (ecart_jours <= 10 and score_global >= seuil_orange) or (
-                ecart_jours <= tolerance_jours and op_montant > 0
-            ):
-                meilleur_statut = "ORANGE"
+    # --- Étape 2 : N-à-1 (plusieurs lignes de l'extrait -> 1 écriture du journal) ---
+    # On ne regroupe que des opérations non encore classées en VERT
+    candidats_idx = [
+        i
+        for i, op in enumerate(operations_extrait)
+        if op["montant"] is not None and resultats[i][0] != "VERT"
+    ]
 
-    return meilleur_statut
+    for j in ecritures_journal:
+        cible = j["montant"]
+        # Filtrer les opérations dont le texte ressemble au tiers ou libellé de l'écriture journal
+        proches = [
+            i
+            for i in candidats_idx
+            if score_texte_paire(operations_extrait[i]["libelle_norm"], j["tiers"], j["libelle"])
+            >= args.seuil_groupe
+            and ecart_jours_min(
+                [operations_extrait[i]["date"], operations_extrait[i]["valeur"]], [j["date"]]
+            )
+            <= args.fenetre_groupe
+        ]
+
+        if len(proches) < 2:
+            continue
+
+        # Limiter la taille de recherche combinatoire pour rester rapide
+        proches = proches[:14]
+        for taille in range(2, min(args.max_groupe, len(proches)) + 1):
+            for comb in combinations(proches, taille):
+                somme = round(sum(operations_extrait[k]["montant"] for k in comb), 2)
+                if abs(somme - cible) <= 0.01:
+                    scores = [
+                        score_texte_paire(
+                            operations_extrait[k]["libelle_norm"], j["tiers"], j["libelle"]
+                        )
+                        for k in comb
+                    ]
+                    score_moy = sum(scores) / len(scores)
+                    ecart_max = max(
+                        ecart_jours_min(
+                            [operations_extrait[k]["date"], operations_extrait[k]["valeur"]],
+                            [j["date"]],
+                        )
+                        for k in comb
+                    )
+                    statut_grp = "VERT" if score_moy >= args.seuil_vert else "ORANGE"
+                    detail_grp = (
+                        f"Combiné N-à-1 ({taille} ops = {somme:.2f}, "
+                        f"txt={score_moy:.2f}, écart={ecart_max}j)"
+                    )
+                    for k in comb:
+                        if resultats[k][0] != "VERT" or statut_grp == "VERT":
+                            resultats[k] = (statut_grp, detail_grp)
+
+    # --- Étape 3 : 1-à-N (1 opération de l'extrait -> plusieurs écritures du journal) ---
+    for i, op in enumerate(operations_extrait):
+        if op["montant"] is None or resultats[i][0] == "VERT":
+            continue
+
+        cible = op["montant"]
+        j_proches = [
+            j
+            for j in ecritures_journal
+            if score_texte_paire(op["libelle_norm"], j["tiers"], j["libelle"]) >= args.seuil_groupe
+            and ecart_jours_min([op["date"], op["valeur"]], [j["date"]])
+            <= args.fenetre_groupe
+        ]
+
+        if len(j_proches) < 2:
+            continue
+
+        j_proches = j_proches[:14]
+        for taille in range(2, min(args.max_groupe, len(j_proches)) + 1):
+            for comb in combinations(j_proches, taille):
+                somme = round(sum(item["montant"] for item in comb), 2)
+                if abs(somme - cible) <= 0.01:
+                    scores = [
+                        score_texte_paire(op["libelle_norm"], item["tiers"], item["libelle"])
+                        for item in comb
+                    ]
+                    score_moy = sum(scores) / len(scores)
+                    ecart_max = max(
+                        ecart_jours_min([op["date"], op["valeur"]], [item["date"]])
+                        for item in comb
+                    )
+                    statut_div = "VERT" if score_moy >= args.seuil_vert else "ORANGE"
+                    detail_div = (
+                        f"Divisé 1-à-N ({taille} écritures = {somme:.2f}, "
+                        f"txt={score_moy:.2f}, écart={ecart_max}j)"
+                    )
+                    if resultats[i][0] != "VERT" or statut_div == "VERT":
+                        resultats[i] = (statut_div, detail_div)
+
+    return resultats
 
 
 def executer_reconciliation(args):
-    journal_df = charger_journal(args.journal)
+    ecritures_journal = charger_journal(args.journal)
     lignes_extrait, _ = charger_extrait_lignes(args.extrait)
 
     header_idx = None
@@ -331,22 +470,8 @@ def executer_reconciliation(args):
     idx_debit = next((i for i, h in enumerate(norm_headers) if "debit" in h), None)
     idx_credit = next((i for i, h in enumerate(norm_headers) if "credit" in h), None)
 
-    wb_out = openpyxl.Workbook()
-    ws_extrait = wb_out.active
-    ws_extrait.title = "Extrait_Rapproche"
-    ws_manquantes = wb_out.create_sheet(title=args.feuille)
-
-    current_row_extrait = 1
-    for r in range(header_idx):
-        ws_extrait.append(lignes_extrait[r])
-        current_row_extrait += 1
-
-    ws_extrait.append(headers + ["STATUT_RAPPROCHEMENT"])
-    current_row_extrait += 1
-    ws_manquantes.append(headers)
-
-    stats = {"VERT": 0, "ORANGE": 0, "ROUGE": 0}
-
+    # Préparer les opérations
+    operations = []
     for row in lignes_extrait[header_idx + 1 :]:
         dt_op = parser_date(row[idx_date]) if idx_date < len(row) else None
         dt_val = (
@@ -365,26 +490,47 @@ def executer_reconciliation(args):
         if mnt_op is None and idx_credit is not None and idx_credit < len(row):
             mnt_op = parser_montant(row[idx_credit])
 
-        if dt_op is None and mnt_op is None and not lib_norm:
-            ws_extrait.append(list(row) + [""])
+        is_op = not (dt_op is None and mnt_op is None and not lib_norm)
+        operations.append(
+            {
+                "raw_row": list(row),
+                "is_op": is_op,
+                "date": dt_op,
+                "valeur": dt_val,
+                "libelle_norm": lib_norm,
+                "montant": mnt_op,
+            }
+        )
+
+    ops_a_evaluer = [op if op["is_op"] else {"montant": None, "date": None, "valeur": None, "libelle_norm": ""} for op in operations]
+    evaluations = evaluer_operations_avec_groupes(ops_a_evaluer, ecritures_journal, args)
+
+    wb_out = openpyxl.Workbook()
+    ws_extrait = wb_out.active
+    ws_extrait.title = "Extrait_Rapproche"
+    ws_a_traiter = wb_out.create_sheet(title=args.feuille)
+
+    current_row_extrait = 1
+    for r in range(header_idx):
+        ws_extrait.append(lignes_extrait[r])
+        current_row_extrait += 1
+
+    ws_extrait.append(headers + ["STATUT_RAPPROCHEMENT", "DETAIL_RAPPROCHEMENT"])
+    current_row_extrait += 1
+
+    # Dans la nouvelle feuille, on copie toute la ligne d'origine + le statut pour repérer ORANGE vs ROUGE
+    ws_a_traiter.append(headers + ["STATUT_RAPPROCHEMENT"])
+    current_row_cible = 2
+
+    stats = {"VERT": 0, "ORANGE": 0, "ROUGE": 0}
+
+    for op, (statut, detail) in zip(operations, evaluations):
+        if not op["is_op"]:
+            ws_extrait.append(op["raw_row"] + ["", ""])
             current_row_extrait += 1
             continue
 
-        statut = evaluer_operation(
-            dt_op,
-            dt_val,
-            mnt_op,
-            lib_norm,
-            journal_df,
-            args.seuil_vert,
-            args.seuil_orange,
-            args.tolerance_jours,
-        )
         stats[statut] = stats.get(statut, 0) + 1
-
-        ligne_complete = list(row) + [statut]
-        ws_extrait.append(ligne_complete)
-
         fill = (
             FILL_VERT
             if statut == "VERT"
@@ -392,15 +538,22 @@ def executer_reconciliation(args):
             if statut == "ORANGE"
             else FILL_ROUGE
         )
-        for col_i in range(1, len(ligne_complete) + 1):
+
+        ligne_extrait = op["raw_row"] + [statut, detail]
+        ws_extrait.append(ligne_extrait)
+        for col_i in range(1, len(ligne_extrait) + 1):
             ws_extrait.cell(row=current_row_extrait, column=col_i).fill = fill
-
-        if statut == "ROUGE":
-            ws_manquantes.append(list(row))
-
         current_row_extrait += 1
 
-    for ws in (ws_extrait, ws_manquantes):
+        # Copie toute la ligne pour les opérations ORANGE et ROUGE
+        if statut in ("ORANGE", "ROUGE"):
+            ligne_cible = op["raw_row"] + [statut]
+            ws_a_traiter.append(ligne_cible)
+            for col_i in range(1, len(ligne_cible) + 1):
+                ws_a_traiter.cell(row=current_row_cible, column=col_i).fill = fill
+            current_row_cible += 1
+
+    for ws in (ws_extrait, ws_a_traiter):
         for col in ws.columns:
             col_letter = openpyxl.utils.get_column_letter(col[0].column)
             max_len = max(
@@ -410,10 +563,13 @@ def executer_reconciliation(args):
 
     wb_out.save(args.sortie)
     print(f"Réconciliation terminée -> {args.sortie}")
-    print(f"Vert (comptabilisées) : {stats['VERT']}")
-    print(f"Orange (doute)        : {stats['ORANGE']}")
-    print(f"Rouge (non trouvées)  : {stats['ROUGE']}")
-    print(f"Nouvelle feuille '{args.feuille}' créée avec {stats['ROUGE']} ligne(s).")
+    print(f"Vert (comptabilisées)           : {stats['VERT']}")
+    print(f"Orange (doute / à vérifier)     : {stats['ORANGE']}")
+    print(f"Rouge (non trouvées)            : {stats['ROUGE']}")
+    print(
+        f"Nouvelle feuille '{args.feuille}' créée avec "
+        f"{stats['ORANGE'] + stats['ROUGE']} ligne(s) (ORANGE + ROUGE)."
+    )
 
 
 if __name__ == "__main__":
